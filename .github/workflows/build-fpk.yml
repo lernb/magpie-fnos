@@ -1,0 +1,205 @@
+name: Build Magpie fnOS FPK
+
+on:
+  workflow_dispatch:
+    inputs:
+      magpie_tag:
+        description: "ghcr.io/yetone/magpie tag (latest, stable, daily)"
+        required: false
+        default: "latest"
+      fnpack_version:
+        description: "fnpack CLI version"
+        required: false
+        default: "1.2.1"
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fnos_arch: x86
+            docker_platform: linux/amd64
+          - fnos_arch: arm
+            docker_platform: linux/arm64
+
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Generate fnOS FPK project & official Magpie icons
+        run: |
+          git clone --depth 1 https://github.com/yetone/magpie.git /tmp/magpie-src
+          python3 - << 'PY'
+          import json, os, textwrap
+          from pathlib import Path
+
+          base = Path("magpie-fnos")
+          def w(rel, txt, exe=False):
+              p = base / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(textwrap.dedent(txt).lstrip("\n"), encoding="utf-8", newline="\n")
+              if exe:
+                  os.chmod(p, 0o755)
+
+          w("manifest", '''
+          appname=magpie
+          version=0.1.0
+          display_name=Magpie AI Gateway
+          desc=将你的所有 AI 订阅与 API 密钥池化为统一网关，支持多 Agent 路由、故障转移与隐私脱敏。
+          source=thirdparty
+          platform=${{ matrix.fnos_arch }}
+          maintainer=Community
+          maintainer_url=https://github.com/yetone/magpie
+          ctl_stop=true
+          desktop_uidir=ui
+          desktop_applaunchname=magpie.main
+          service_port=3430
+          checkport=true
+          disable_authorization_path=true
+          ''')
+
+          w("config/privilege", json.dumps({"defaults": {"run-as": "package"}}, indent=2) + "\n")
+          w("config/resource", "{}\n")
+          w("app/ui/config", json.dumps({
+              ".url": {
+                  "magpie.main": {
+                      "title": "Magpie",
+                      "icon": "images/icon_{0}.png",
+                      "type": "url",
+                      "protocol": "http",
+                      "port": "${wizard_port}",
+                      "url": "/",
+                      "allUsers": False,
+                      "control": {"accessPerm": "readonly"}
+                  }
+              }
+          }, indent=2) + "\n")
+
+          wiz = [{
+              "stepTitle": "基础配置",
+              "items": [
+                  {"type": "tips", "helpText": "安装后可通过 http://<NAS_IP>:<端口>/?k=<访问密钥> 登录 Magpie Web 控制台；该端口同时提供 /v1 API 网关。"},
+                  {"type": "text", "field": "wizard_port", "label": "服务端口", "initValue": "3430", "rules": [{"required": True, "message": "请输入服务端口号"}, {"pattern": "^[0-9]+$", "message": "端口必须为数字"}]},
+                  {"type": "password", "field": "wizard_web_key", "label": "Web 访问密钥 (MAGPIE_WEB_KEY)", "rules": [{"required": True, "message": "请设置至少 16 位的访问密钥"}, {"min": 16, "message": "密钥长度不能少于 16 个字符"}]},
+                  {"type": "text", "field": "wizard_public_url", "label": "外部访问地址（可选）", "initValue": "", "rules": []}
+              ]
+          }]
+          w("wizard/install", json.dumps(wiz, indent=2, ensure_ascii=False) + "\n")
+          w("wizard/config", json.dumps(wiz, indent=2, ensure_ascii=False) + "\n")
+          w("wizard/uninstall", json.dumps([{
+              "stepTitle": "卸载选项",
+              "items": [{"type": "radio", "field": "wizard_delete_data", "label": "应用数据", "initValue": "keep", "options": [{"label": "保留配置与订阅数据（推荐）", "value": "keep"}, {"label": "彻底清除配置与数据（不可恢复）", "value": "delete"}]}]
+          }], indent=2, ensure_ascii=False) + "\n")
+
+          env_cb = '''
+          #!/bin/bash
+          set -euo pipefail
+          ENV_FILE="${TRIM_PKGETC}/magpie.env"
+          PORT="${wizard_port:-3430}"
+          WEB_KEY="${wizard_web_key:-}"
+          PUBLIC_URL="${wizard_public_url:-}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+            echo "Invalid port: $PORT" > "$TRIM_TEMP_LOGFILE"; exit 1
+          fi
+          if [ "${#WEB_KEY}" -lt 16 ]; then
+            echo "MAGPIE_WEB_KEY must be at least 16 characters." > "$TRIM_TEMP_LOGFILE"; exit 1
+          fi
+          mkdir -p "$TRIM_PKGETC" "$TRIM_PKGVAR/cache" "$TRIM_PKGVAR/data" "$TRIM_PKGVAR/state" "$TRIM_PKGHOME"
+          cat > "$ENV_FILE" <<EOF
+          MAGPIE_PORT=${PORT}
+          MAGPIE_WEB_KEY=${WEB_KEY}
+          MAGPIE_PUBLIC_URL=${PUBLIC_URL}
+          EOF
+          chmod 600 "$ENV_FILE"
+          '''
+          w("cmd/install_callback", env_cb, True)
+          w("cmd/config_callback", env_cb, True)
+          for s in ["install_init", "upgrade_init", "upgrade_callback", "config_init", "uninstall_init"]:
+              w(f"cmd/{s}", "#!/bin/bash\nexit 0\n", True)
+          w("cmd/uninstall_callback", '''
+          #!/bin/bash
+          set -euo pipefail
+          if [ "${wizard_delete_data:-keep}" = "delete" ]; then
+            rm -rf "${TRIM_PKGETC:?}"/* "${TRIM_PKGVAR:?}"/* "${TRIM_PKGHOME:?}"/* || true
+          fi
+          ''', True)
+          w("cmd/main", '''
+          #!/bin/bash
+          set -euo pipefail
+          BIN="${TRIM_APPDEST}/bin/magpie"
+          ENV_FILE="${TRIM_PKGETC}/magpie.env"
+          PID_FILE="${TRIM_PKGVAR}/magpie.pid"
+          LOG_FILE="${TRIM_PKGVAR}/magpie.log"
+          is_running() {
+            [ -f "$PID_FILE" ] && pid=$(cat "$PID_FILE" 2>/dev/null || true) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+          }
+          case "${1:-}" in
+            start)
+              is_running && exit 0
+              [ ! -x "$BIN" ] && { echo "Missing magpie binary at $BIN" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+              [ -f "$ENV_FILE" ] && source "$ENV_FILE"
+              PORT="${MAGPIE_PORT:-${TRIM_SERVICE_PORT:-3430}}"
+              mkdir -p "$TRIM_PKGVAR/cache" "$TRIM_PKGVAR/data" "$TRIM_PKGVAR/state" "$TRIM_PKGHOME"
+              export HOME="$TRIM_PKGHOME" XDG_CONFIG_HOME="$TRIM_PKGETC" XDG_CACHE_HOME="$TRIM_PKGVAR/cache" XDG_DATA_HOME="$TRIM_PKGVAR/data" XDG_STATE_HOME="$TRIM_PKGVAR/state"
+              export MAGPIE_WEB_KEY="${MAGPIE_WEB_KEY:-}"
+              [ -n "${MAGPIE_PUBLIC_URL:-}" ] && export MAGPIE_PUBLIC_URL
+              nohup "$BIN" web --addr "0.0.0.0:${PORT}" --no-open >> "$LOG_FILE" 2>&1 &
+              echo $! > "$PID_FILE"
+              sleep 1
+              is_running && exit 0
+              echo "Magpie failed to start. Check $LOG_FILE" > "$TRIM_TEMP_LOGFILE"; exit 1 ;;
+            stop)
+              if is_running; then
+                pid=$(cat "$PID_FILE")
+                kill -TERM "$pid" 2>/dev/null || true
+                for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+                kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+              fi
+              rm -f "$PID_FILE"; exit 0 ;;
+            status)
+              is_running && exit 0 || exit 3 ;;
+            *) exit 1 ;;
+          esac
+          ''', True)
+          PY
+          mkdir -p magpie-fnos/app/ui/images
+          (cd /tmp/magpie-src && go run build/icon/gen.go app 64 "$GITHUB_WORKSPACE/magpie-fnos/ICON.PNG" && go run build/icon/gen.go app 256 "$GITHUB_WORKSPACE/magpie-fnos/ICON_256.PNG")
+          cp magpie-fnos/ICON.PNG magpie-fnos/app/ui/images/icon_64.png
+          cp magpie-fnos/ICON_256.PNG magpie-fnos/app/ui/images/icon_256.png
+
+      - name: Extract magpie binary from official image
+        env:
+          TAG: ${{ github.event.inputs.magpie_tag || 'latest' }}
+        run: |
+          docker pull --platform "${{ matrix.docker_platform }}" "ghcr.io/yetone/magpie:${TAG}"
+          cid=$(docker create --platform "${{ matrix.docker_platform }}" "ghcr.io/yetone/magpie:${TAG}")
+          mkdir -p magpie-fnos/app/bin
+          docker cp "${cid}:/magpie" magpie-fnos/app/bin/magpie
+          docker rm "${cid}"
+          chmod +x magpie-fnos/app/bin/magpie
+
+      - name: Download fnpack & build FPK
+        env:
+          FNPACK_VERSION: ${{ github.event.inputs.fnpack_version || '1.2.1' }}
+        run: |
+          curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64" -o /tmp/fnpack
+          chmod +x /tmp/fnpack
+          sudo mv /tmp/fnpack /usr/local/bin/fnpack
+          fnpack build --directory magpie-fnos
+          mkdir -p dist
+          mv magpie-fnos/*.fpk "dist/magpie-${{ matrix.fnos_arch }}.fpk" 2>/dev/null || mv *.fpk "dist/magpie-${{ matrix.fnos_arch }}.fpk"
+
+      - name: Upload FPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: magpie-fnos-${{ matrix.fnos_arch }}
+          path: dist/magpie-${{ matrix.fnos_arch }}.fpk
+          retention-days: 30
