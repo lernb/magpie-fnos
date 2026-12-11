@@ -65,13 +65,13 @@ jobs:
               if exe:
                   os.chmod(p, 0o755)
 
-          w("manifest", f'''
+          w("manifest", '''
           appname=magpie
-          version={ver}
+          version=__MAGPIE_VER__
           display_name=Magpie AI Gateway
           desc=开源本地 AI 模型网关与多 Agent 配置中心（支持模型格式转换、配额轮询与多订阅聚合）。
           source=thirdparty
-          platform=${{{{ matrix.fnos_arch }}}}
+          platform=${{ matrix.fnos_arch }}
           maintainer=Community
           maintainer_url=https://github.com/yetone/magpie
           ctl_stop=true
@@ -80,7 +80,7 @@ jobs:
           service_port=3430
           checkport=false
           disable_authorization_path=false
-          ''')
+          '''.replace("__MAGPIE_VER__", ver))
 
           w("config/privilege", json.dumps({
               "defaults": {"run-as": "package"},
