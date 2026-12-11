@@ -61,6 +61,35 @@ jobs:
           im.resize((256, 256), Image.LANCZOS).save("magpie-fnos/app/ui/images/icon_256.png")
           PY
 
+      - name: Download & bundle Bun runtime
+        env:
+          BUN_VERSION: "1.4.4"
+          BUN_SHA256_X86: "e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76"
+          BUN_SHA256_ARM: "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e"
+          FNO_ARCH: ${{ matrix.fnos_arch }}
+        run: |
+          set -euo pipefail
+          case "$FNO_ARCH" in
+            x86) BUN_ASSET="bun-linux-x64-baseline.zip"; BUN_SHA256="$BUN_SHA256_X86" ;;
+            arm) BUN_ASSET="bun-linux-aarch64.zip"; BUN_SHA256="$BUN_SHA256_ARM" ;;
+            *) echo "未知 fnos_arch: $FNO_ARCH" >&2; exit 1 ;;
+          esac
+          mkdir -p magpie-fnos/app/bin /tmp/bun-runtime
+          curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}" -o "/tmp/${BUN_ASSET}"
+          echo "${BUN_SHA256}  /tmp/${BUN_ASSET}" | sha256sum -c -
+          unzip -q -o "/tmp/${BUN_ASSET}" -d /tmp/bun-runtime
+          BUN_SRC="$(find /tmp/bun-runtime -type f -name bun -print -quit)"
+          if [ -z "$BUN_SRC" ]; then
+            echo "Bun binary not found in ${BUN_ASSET}" >&2
+            exit 1
+          fi
+          install -m 0755 "$BUN_SRC" magpie-fnos/app/bin/bun
+          if [ -L magpie-fnos/app/bin/bun ] || [ ! -f magpie-fnos/app/bin/bun ]; then
+            echo "Bun binary is not a regular file" >&2
+            exit 1
+          fi
+          file magpie-fnos/app/bin/bun
+
       - name: Generate fnOS FPK project files
         run: |
           python3 - << 'PY'
@@ -200,6 +229,14 @@ jobs:
               export XDG_DATA_HOME="$TRIM_PKGVAR/data"
               export XDG_STATE_HOME="$TRIM_PKGVAR/state"
               mkdir -p "$HOME" "$XDG_CONFIG_HOME/magpie" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+
+              BUN_BIN="${TRIM_APPDEST}/bin/bun"
+              if [ ! -x "$BUN_BIN" ] || [ -L "$BUN_BIN" ]; then
+                echo "启动失败：缺少自带的 bun 运行时（app/bin/bun）。" > "$TRIM_TEMP_LOGFILE"
+                exit 1
+              fi
+              export MAGPIE_BUN="$BUN_BIN"
+              export PATH="$(dirname "$BUN_BIN"):${PATH}"
 
               SHARE_BACKUP=$(echo "${TRIM_DATA_SHARE_PATHS:-}" | tr ':' '\n' | grep '/magpie/backups$' | head -n 1 || true)
               if [ -n "$SHARE_BACKUP" ] && mkdir -p "$SHARE_BACKUP" 2>/dev/null; then
